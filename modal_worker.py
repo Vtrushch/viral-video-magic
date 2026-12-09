@@ -164,7 +164,7 @@ burst_image = (
     modal.Image.debian_slim()
     .pip_install("yt-dlp[default]", "requests")
     .run_commands(
-        "apt-get update && apt-get install -y curl ca-certificates ffmpeg unzip",
+        "apt-get update && apt-get install -y curl ca-certificates ffmpeg unzip aria2",
         "curl -fsSL https://deno.land/install.sh | sh",
         "ln -sf /root/.deno/bin/deno /usr/local/bin/deno",
         # Keep the burst's yt-dlp CURRENT. It used to pin 2026.8.19, which silently
@@ -2690,6 +2690,13 @@ def _yt_direct_burst(source_url: str, video_id: str, slot: int):
     tmpl = f"/tmp/burst_{slot}.%(ext)s"
     common = ["--merge-output-format", "mp4", "--no-playlist", "--no-check-certificates",
               "--socket-timeout", "30", "--retries", "2", "--max-filesize", "2000M",
+              # aria2c multi-connection (16 conns) → 3-8x faster transfer, so the
+              # burst can finish LONGER videos inside its 30s budget. Single-stream
+              # timed out on them → they used to fall through to paid Apify. Keep
+              # m3u8:native — aria2c can't assemble HLS.
+              "--concurrent-fragments", "8",
+              "--downloader", "aria2c", "--downloader", "m3u8:native",
+              "--downloader-args", "aria2c:-x16 -s16 -k1M",
               "--write-info-json", "-o", tmpl, source_url]
     strategies = [
         ["yt-dlp", *ejs, "-f", YT_FORMAT_H264, *ck, *common],
@@ -2868,7 +2875,7 @@ def download_url_and_analyze(source_url: str, video_id: str, user_id: str, platf
         # through to the paid Apify fallback below.
         if platform == "youtube":
             try:
-                K = 5
+                K = 8
                 print(f"🎰 Direct burst: {K} parallel attempts on fresh IPs...")
                 burst = list(_yt_direct_burst.map([source_url] * K, [video_id] * K, list(range(K))))
                 wins = [b for b in burst if b.get("ok")]
@@ -3184,11 +3191,14 @@ def download_url_and_analyze(source_url: str, video_id: str, user_id: str, platf
             # Transient YouTube bot-block → respawn on a FRESH Modal container
             # (new egress IP) before surfacing failure. Definitive errors
             # (private / removed / geo / members-only) skip this — no IP can fix them.
-            # Respawn to a fresh Modal IP only when Apify did NOT handle it. If
-            # johnvc ran (apify_used), respawning just re-runs direct + johnvc and
-            # re-downloads — Apify isn't Modal-IP-dependent, so it won't help.
-            MAX_DL_ATTEMPTS = 2  # extra retries after the first (3 distinct IPs total)
-            if platform == "youtube" and not definitive_failure and not apify_used and attempt < MAX_DL_ATTEMPTS:
+            # We only reach here when the file DIDN'T land (the burst AND any Apify
+            # net both missed), so a fresh-IP burst retry is a free, worthwhile shot
+            # — fire it regardless of whether an Apify token was present. (A dead or
+            # over-limit Apify token used to flip apify_used=True and SILENTLY
+            # suppress this free retry — the worst of both worlds: no Apify AND no
+            # free respawn. That was a big reason downloads looked "totally broken".)
+            MAX_DL_ATTEMPTS = 2  # extra retries after the first (3 distinct IP rounds total)
+            if platform == "youtube" and not definitive_failure and attempt < MAX_DL_ATTEMPTS:
                 next_attempt = attempt + 1
                 print(f"🔁 YouTube bot-block on attempt {attempt+1}/{MAX_DL_ATTEMPTS+1} — "
                       f"respawning on a fresh IP (attempt {next_attempt+1}/{MAX_DL_ATTEMPTS+1})")
