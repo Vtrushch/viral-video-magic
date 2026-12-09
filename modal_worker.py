@@ -162,11 +162,18 @@ secrets = [
 # is exactly what keeps the burst ~15s.
 burst_image = (
     modal.Image.debian_slim()
-    .pip_install("yt-dlp==2026.8.19", "requests")
+    .pip_install("yt-dlp[default]", "requests")
     .run_commands(
         "apt-get update && apt-get install -y curl ca-certificates ffmpeg unzip",
         "curl -fsSL https://deno.land/install.sh | sh",
         "ln -sf /root/.deno/bin/deno /usr/local/bin/deno",
+        # Keep the burst's yt-dlp CURRENT. It used to pin 2026.8.19, which silently
+        # went ~4 months stale (YouTube breaks old yt-dlp within days) → the burst
+        # landed ~0% and every YouTube import fell through to the paid Apify path.
+        # Install latest at build (bump the date to cache-bust) AND self-update at
+        # runtime in _yt_direct_burst, so the free path never rots between deploys.
+        "pip install --upgrade yt-dlp[default]  # cache-bust 2026-12-09",
+        "python -c \"import yt_dlp; print('burst yt-dlp:', yt_dlp.version.__version__)\"",
     )
 )
 
@@ -2663,6 +2670,13 @@ def _yt_direct_burst(source_url: str, video_id: str, slot: int):
     import glob
     import json
     import shutil
+
+    # Self-update yt-dlp before trying (same as the main worker's download path).
+    # The burst image ships a current yt-dlp, but YouTube breaks releases within
+    # days — this keeps every fresh-IP attempt on the newest yt-dlp without a
+    # redeploy. Once-per-container (cached by _YTDLP_SELF_UPDATED), so warm
+    # containers skip it; runs before the 30s strategy budget starts below.
+    ensure_latest_ytdlp()
 
     out = {"slot": slot, "ok": False, "reason": "other"}
     cookies_path = None
